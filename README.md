@@ -6,7 +6,7 @@
 
 - **`backend/`** — Python FastAPI server, SQLite persistence, Sensor Health Validator, Hybrid Explainable AI/ML Risk Engine (Geotechnical Rules + ML Classifier + Anomaly Detection), multilingual Alert Dispatcher (`EN`, `HI`, `AS`, `Mizo`, `Khasi`), and WebSocket live stream (`/ws/live`).
 - **`simulator/`** — Python Virtual-Sensor Node Simulator modeling 3 NER corridors (`NER-MZ-01` Aizawl, `NER-ML-02` Cherrapunji, `NER-SK-03` Gangtok) with virtual edge failsafe alarms, offline ring-buffer queueing/sync, and fault injection.
-- **`dashboard/`** — React (Vite) + Tailwind CSS + Leaflet NER Map + Recharts live monitoring dashboard with 1-click demo scenario triggers and multilingual safety actions.
+- **`dashboard/`** — React (Vite) + Tailwind CSS + Three.js WebGL 3D geotechnical slope cutaway + Leaflet NER Map + Recharts live monitoring dashboard with 1-click demo scenario triggers, opt-in Web Audio critical alert chimes, and multilingual safety actions.
 - **`docs/`** — Complete Design Engineering academic report, Mermaid system diagrams, verified NER dataset/ML analysis, and testing/budget/demo documentation.
 
 ## Quickstart (3 Terminals)

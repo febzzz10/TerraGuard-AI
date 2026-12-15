@@ -120,3 +120,26 @@ def test_offline_batch_sync_flushes_buffered_packets(tmp_path: Path) -> None:
     history = client.get("/api/nodes/NER-MZ-01/telemetry").json()
     assert len(history) == 2
     assert all(item["buffered_offline"] is True for item in history)
+
+
+def test_websocket_receives_connected_and_telemetry_broadcast(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    with client.websocket_connect("/ws/live") as ws:
+        hello = ws.receive_json()
+        assert hello["event"] == "connected"
+
+        res = client.post(
+            "/api/telemetry",
+            json={
+                "node_id": "NER-MZ-01",
+                "rainfall_mm_hr": 5.0,
+                "soil_moisture_pct": 35.0,
+                "tilt_deg": 0.4,
+                "vibration_g": 0.02,
+            },
+        )
+        assert res.status_code == 200
+
+        update = ws.receive_json()
+        assert update["event"] == "telemetry_update"
+        assert update["telemetry"]["node_id"] == "NER-MZ-01"

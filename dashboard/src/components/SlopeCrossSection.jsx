@@ -1778,27 +1778,25 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
       roomEnv.dispose()
       envRT.dispose()
       pmremGenerator.dispose()
-      terrainGeo.dispose()
-      terrainMat.dispose()
-      quadGridGeo.dispose()
-      quadGridMat.dispose()
-      terraceStoneMat.dispose()
-      frontWallGeo.dispose()
-      backWallGeo.dispose()
-      leftWallGeo.dispose()
-      rightWallGeo.dispose()
-      strataMat.dispose()
-      waterWedgeGeo.dispose()
-      waterWedgeMat.dispose()
-      phreaticLineGeo.dispose()
-      phreaticLineMat.dispose()
-      slipGeo.dispose()
-      slipMat.dispose()
-      debrisGeo.dispose()
-      debrisMat.dispose()
-      rainGeo.dispose()
-      rainMat.dispose()
-      trackedDisposables.forEach((d) => d?.dispose?.())
+
+      const toDispose = new Set(trackedDisposables)
+      scene.traverse((obj) => {
+        if (obj.geometry) toDispose.add(obj.geometry)
+        if (obj.material) {
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material]
+          mats.forEach((mat) => {
+            if (!mat) return
+            toDispose.add(mat)
+            if (mat.map) toDispose.add(mat.map)
+            if (mat.bumpMap) toDispose.add(mat.bumpMap)
+            if (mat.roughnessMap) toDispose.add(mat.roughnessMap)
+            if (mat.normalMap) toDispose.add(mat.normalMap)
+            if (mat.emissiveMap) toDispose.add(mat.emissiveMap)
+            if (mat.alphaMap) toDispose.add(mat.alphaMap)
+          })
+        }
+      })
+      toDispose.forEach((resource) => resource?.dispose?.())
       renderer.dispose()
     }
   }, [])

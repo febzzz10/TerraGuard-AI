@@ -174,6 +174,17 @@ export default function App() {
     return () => clearInterval(interval)
   }, [fetchAll, selectedNodeId])
 
+  const selectedNodeIdRef = useRef(selectedNodeId)
+  const fetchAllRef = useRef(fetchAll)
+
+  useEffect(() => {
+    selectedNodeIdRef.current = selectedNodeId
+  }, [selectedNodeId])
+
+  useEffect(() => {
+    fetchAllRef.current = fetchAll
+  }, [fetchAll])
+
   useEffect(() => {
     const proto = window.location.protocol === 'https:' ? 'wss' : 'ws'
     const wsUrl = API_BASE
@@ -181,17 +192,48 @@ export default function App() {
       : `${proto}://${window.location.host}/ws/live`
 
     let ws
-    try {
-      ws = new WebSocket(wsUrl)
-      ws.onopen = () => setWsConnected(true)
-      ws.onclose = () => setWsConnected(false)
-      ws.onerror = () => setWsConnected(false)
-      ws.onmessage = () => fetchAll(selectedNodeId)
-    } catch {
-      setWsConnected(false)
+    let reconnectTimer = null
+    let disposed = false
+
+    const connect = () => {
+      if (disposed) return
+      try {
+        ws = new WebSocket(wsUrl)
+        ws.onopen = () => setWsConnected(true)
+        ws.onclose = () => {
+          setWsConnected(false)
+          if (!disposed) {
+            reconnectTimer = setTimeout(connect, 3000)
+          }
+        }
+        ws.onerror = () => {
+          setWsConnected(false)
+        }
+        ws.onmessage = (evt) => {
+          try {
+            const payload = JSON.parse(evt.data)
+            if (payload?.event === 'ping' || payload?.event === 'connected') return
+          } catch {
+            // Non-JSON payload: fall through to refresh
+          }
+          fetchAllRef.current(selectedNodeIdRef.current)
+        }
+      } catch {
+        setWsConnected(false)
+        if (!disposed) {
+          reconnectTimer = setTimeout(connect, 3000)
+        }
+      }
     }
-    return () => ws && ws.close()
-  }, [fetchAll, selectedNodeId])
+
+    connect()
+
+    return () => {
+      disposed = true
+      if (reconnectTimer) clearTimeout(reconnectTimer)
+      if (ws) ws.close()
+    }
+  }, [])
 
   // Keyboard shortcuts: 1 / 2 / 3 switch corridors, M toggles audio alert
   useEffect(() => {

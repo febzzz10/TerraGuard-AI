@@ -54,7 +54,7 @@ def create_app(db_path: str | Path | None = None, seed_demo_baseline: bool = Tru
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
-        allow_credentials=True,
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -161,13 +161,13 @@ def create_app(db_path: str | Path | None = None, seed_demo_baseline: bool = Tru
 
     @app.post("/api/telemetry")
     async def ingest_telemetry(payload: TelemetryPayload) -> dict[str, Any]:
-        result = _ingest_single(payload)
+        result = await asyncio.to_thread(_ingest_single, payload)
         await ws_manager.broadcast({"event": "telemetry_update", **result})
         return result
 
     @app.post("/api/telemetry/batch")
     async def ingest_telemetry_batch(batch: BatchTelemetryPayload) -> dict[str, Any]:
-        results = [_ingest_single(pkt) for pkt in batch.packets]
+        results = await asyncio.to_thread(lambda: [_ingest_single(pkt) for pkt in batch.packets])
         last = results[-1]
         await ws_manager.broadcast(
             {
@@ -293,7 +293,7 @@ def create_app(db_path: str | Path | None = None, seed_demo_baseline: bool = Tru
                 detail="Unknown scenario. Use: normal, monsoon_ramp, critical_tilt, sensor_fault, offline_recovery",
             )
 
-        results = [_ingest_single(pkt) for pkt in packets]
+        results = await asyncio.to_thread(lambda: [_ingest_single(pkt) for pkt in packets])
         await ws_manager.broadcast(
             {
                 "event": "scenario_executed",
@@ -311,14 +311,12 @@ def create_app(db_path: str | Path | None = None, seed_demo_baseline: bool = Tru
         try:
             await websocket.send_json({"event": "connected", "message": "TerraGuard AI live stream active"})
             while True:
-                # Keepalive receive loop
-                await asyncio.wait_for(websocket.receive_text(), timeout=30.0)
-        except asyncio.TimeoutError:
-            # Periodic ping; keep listening until client disconnects
-            try:
-                await websocket.send_json({"event": "ping"})
-            except Exception:
-                ws_manager.disconnect(websocket)
+                try:
+                    # Keepalive receive loop
+                    await asyncio.wait_for(websocket.receive_text(), timeout=30.0)
+                except asyncio.TimeoutError:
+                    # Periodic ping; keep listening until client disconnects
+                    await websocket.send_json({"event": "ping"})
         except WebSocketDisconnect:
             ws_manager.disconnect(websocket)
         except Exception:

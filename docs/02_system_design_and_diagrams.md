@@ -31,8 +31,9 @@ flowchart TD
     end
 
     subgraph Frontend["React Monitoring Dashboard (dashboard/src/)"]
+        SLOPE["3D Geotechnical Slope Cutaway (Three.js WebGL)"]
         MAP["Interactive NER Map (Leaflet)"]
-        CARDS["Live Telemetry & Explainable Risk Panel"]
+        CARDS["Live Telemetry, Explainable Risk & Opt-In Audio Chime"]
         CHARTS["Historical Multi-Sensor Graphs (Recharts)"]
         CTRL["Scenario Simulator Controls & Alert Log"]
     end
@@ -198,25 +199,19 @@ sequenceDiagram
 
 ```text
 +-----------------------------------------------------------------------------------+
-| [Shield] TerraGuard AI (NER India)     [Language: EN/HI/AS/Mizo/Khasi] [Live WS]  |
-+-----------------------------------------------------------------------------------+
-|  NER INTERACTIVE MAP (Leaflet)          |  MONITORED HILL CORRIDORS               |
-|  - Aizawl (NER-MZ-01)                   |  [x] Aizawl — Thuampui Slope    [Low]   |
-|  - Cherrapunji (NER-ML-02)              |  [ ] Cherrapunji — Sohra        [High]  |
-|  - Gangtok (NER-SK-03)                  |  [ ] Gangtok — Tadong Slope     [Low]   |
-|                                         |  VIRTUAL-SENSOR DEMO CONTROLS           |
-|                                         |  [Normal][Monsoon][Tilt][Fault][Offline]|
-+-----------------------------------------+-----------------------------------------+
-|  EXPLAINABLE AI RISK BANNER             |  RECOMMENDED SAFETY ACTIONS (Selected   |
-|  CRITICAL RISK (92/100) | Rule + ML     |  Regional Language)                     |
-|  Reason Codes:                          |  - Action 1                             |
-|   * Extreme rainfall + saturated soil   |  - Action 2                             |
-|   * Slope tilt 3.95 deg >= 3.8 deg      |  - Action 3                             |
-+-----------------------------------------+-----------------------------------------+
-| [Rain mm/hr] [Moisture %] [Tilt deg] [Vibration g] [Temp/Hum] [Battery V / RSSI]  |
-+-----------------------------------------------------------------------------------+
-|  CHART 1: Rainfall & Soil Moisture      |  CHART 2: Slope Tilt & AI Risk Score    |
-+-----------------------------------------+-----------------------------------------+
-|  ALERT HISTORY TABLE (with Ack button)  |  CONNECTIVITY & AI MODEL TRANSPARENCY   |
-+-----------------------------------------------------------------------------------+
+| [Logo] TerraGuard AI (NER India)  [Audio Chime] [EN/HI/AS/Mizo/Khasi] [Live WS]   |
++---------------------+-------------------------------------------------------------+
+| LEFT RAIL           | 4 PRIMARY STAT CARDS: [Rain] [Moisture] [Tilt] [Vibration]  |
+| - Corridors (1/2/3) +-----------------------------------+-------------------------+
+|   Aizawl / Sohra /  | 3D GEOTECHNICAL SLOPE CUTAWAY     | EXPLAINABLE AI RISK     |
+|   Gangtok           | (Three.js WebGL + Camera Presets) | Score/100 + Reasons     |
+| - Virtual-Sensor    +-----------------------------------+-------------------------+
+|   Simulator         | NER INTERACTIVE MAP (Leaflet)     | RECOMMENDED SAFETY      |
+|   [Normal][Monsoon] | Dark / Satellite / Terrain layers | ACTIONS (5 Languages)   |
+|   [Tilt][Fault]     +-----------------------------------+-------------------------+
+|   [Offline]         | HYDRO-MECHANICAL TELEMETRY CHART  | NODE & SENSOR HEALTH    |
+| - Model Info Card   | (Recharts Dual-Axis Trends)       | Temp/Hum, Batt/RSSI     |
+|                     +-----------------------------------+-------------------------+
+|                     | ALERT DISPATCH LOG (with Acknowledge button)                |
++---------------------+-------------------------------------------------------------+
 ```
