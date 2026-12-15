@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.db
+*.sqlite3
+
+# Node / Dashboard
+node_modules/
+dashboard/dist/
+dashboard/.vite/
+
+# Environment
+.env
+.env.local
