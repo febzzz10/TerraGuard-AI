@@ -120,18 +120,119 @@ function getTerrainHeight(x, z, tiltDeg) {
   return Math.max(0.3, h)
 }
 
+// Explicit rigid-body colliders matching rendered scene geometry exactly
+const WALL_COLLIDER = {
+  minX: 0.96,
+  maxX: 1.16,
+  minZ: -2.57,
+  maxZ: 2.57,
+  minY: 0.68,
+  topY: 1.36,
+}
+
+const ROAD_BOUNDS = {
+  minX: 1.16,
+  maxX: 2.14,
+  minZ: -2.58,
+  maxZ: 2.58,
+  topY: 0.77,
+}
+
+const GUARDRAIL_COLLIDER = {
+  minX: 2.085,
+  maxX: 2.135,
+  minZ: -2.55,
+  maxZ: 2.55,
+  topY: 0.97,
+  roadY: 0.77,
+}
+
+const HOUSE_SPECS = [
+  { x: 2.82, z: -1.48, rot: 0.08, scale: 0.98 },
+  { x: 3.22, z: -0.42, rot: -0.06, scale: 0.92 },
+  { x: 2.9, z: 0.78, rot: 0.05, scale: 1.04 },
+  { x: 3.36, z: 1.74, rot: -0.1, scale: 0.84 },
+]
+
+// Precomputed house roof colliders (baseY uses calm terrain height matching dwelling placement)
+let cachedHouseRoofs = null
+function getHouseRoofColliders() {
+  if (cachedHouseRoofs) return cachedHouseRoofs
+  cachedHouseRoofs = HOUSE_SPECS.map((hs) => {
+    const baseY = getTerrainHeight(hs.x, hs.z, 0.4) - 0.14
+    return {
+      x: hs.x,
+      z: hs.z,
+      halfX: 0.34 * hs.scale,
+      halfZ: 0.27 * hs.scale,
+      eaveY: baseY + 0.50 * hs.scale,
+      ridgeY: baseY + 0.66 * hs.scale,
+    }
+  })
+  return cachedHouseRoofs
+}
+
 /**
- * Surface height including retaining wall crest & highway asphalt deck for realistic debris spillover.
+ * Exact terrain surface normal via central finite differences.
  */
-function getDebrisSurfaceHeight(x, z, tiltDeg, allowSpillover) {
-  const terrainY = getTerrainHeight(x, z, tiltDeg)
-  if (allowSpillover && x >= 0.95 && x <= 1.18) {
-    return Math.max(terrainY, 1.36) // top crest of retaining wall
+function getTerrainNormal(x, z, tiltDeg, out = new THREE.Vector3()) {
+  const eps = 0.04
+  const dhdx = (getTerrainHeight(x + eps, z, tiltDeg) - getTerrainHeight(x - eps, z, tiltDeg)) / (2 * eps)
+  const dhdz = (getTerrainHeight(x, z + eps, tiltDeg) - getTerrainHeight(x, z - eps, tiltDeg)) / (2 * eps)
+  return out.set(-dhdx, 1.0, -dhdz).normalize()
+}
+
+/**
+ * Highest solid surface at (x, z) across terrain, retaining wall top deck,
+ * highway asphalt plane, and village house roofs.
+ */
+function getSurfaceHeight(x, z, tiltDeg) {
+  let h = getTerrainHeight(x, z, tiltDeg)
+
+  // Retaining wall solid top deck
+  if (
+    x >= WALL_COLLIDER.minX &&
+    x <= WALL_COLLIDER.maxX &&
+    z >= WALL_COLLIDER.minZ &&
+    z <= WALL_COLLIDER.maxZ
+  ) {
+    h = Math.max(h, WALL_COLLIDER.topY)
   }
-  if (x > 1.16 && x <= 2.14) {
-    return 0.77 // NH-54 asphalt surface
+
+  // NH-54 highway asphalt deck
+  if (
+    x >= ROAD_BOUNDS.minX &&
+    x <= ROAD_BOUNDS.maxX &&
+    z >= ROAD_BOUNDS.minZ &&
+    z <= ROAD_BOUNDS.maxZ
+  ) {
+    h = Math.max(h, ROAD_BOUNDS.topY)
   }
-  return terrainY
+
+  // Village dwelling pitched roofs
+  const roofs = getHouseRoofColliders()
+  for (let i = 0; i < roofs.length; i++) {
+    const r = roofs[i]
+    const dx = Math.abs(x - r.x)
+    const dz = Math.abs(z - r.z)
+    if (dx <= r.halfX && dz <= r.halfZ) {
+      const pitchFrac = 1 - Math.min(1, dz / r.halfZ)
+      const roofY = r.eaveY + pitchFrac * (r.ridgeY - r.eaveY)
+      h = Math.max(h, roofY)
+    }
+  }
+
+  return h
+}
+
+/**
+ * Smooth S-curve subsurface borehole shear deflection across the rotational slip plane.
+ * Anchored at 0 in deep stable bedrock below slipY, deflecting downslope (+X) above slipY.
+ */
+function boreholeShearOffsetX(worldY, slipY, shearAmp) {
+  if (shearAmp <= 0.0001) return 0
+  const s = Math.tanh((worldY - slipY) / 0.22)
+  return shearAmp * 0.5 * (1 + s)
 }
 
 function createTexturedWallGeo(segmentsH, segmentsV) {
@@ -665,8 +766,13 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
     const mastZ = depthZ / 2 - 0.14
 
     const boreholeGroup = new THREE.Group()
+    const slotBackGeo = new THREE.BoxGeometry(0.16, 2.18, 0.08, 1, 16, 1)
+    const slotBackBaseX = Float32Array.from(
+      { length: slotBackGeo.attributes.position.count },
+      (_, i) => slotBackGeo.attributes.position.getX(i)
+    )
     const slotBack = new THREE.Mesh(
-      new THREE.BoxGeometry(0.16, 2.18, 0.08),
+      slotBackGeo,
       new THREE.MeshStandardMaterial({ color: 0x101318, roughness: 0.95 })
     )
     slotBack.position.set(mastX, 1.12, depthZ / 2 - 0.01)
@@ -678,15 +784,31 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
       roughness: 0.32,
       side: THREE.DoubleSide,
     })
-    const casingTube = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.056, 0.056, 2.16, 16, 1, true, Math.PI * 0.25, Math.PI * 1.5),
-      casingMat
+    const casingGeo = new THREE.CylinderGeometry(
+      0.056,
+      0.056,
+      2.16,
+      16,
+      16,
+      true,
+      Math.PI * 0.25,
+      Math.PI * 1.5
     )
+    const casingBaseX = Float32Array.from(
+      { length: casingGeo.attributes.position.count },
+      (_, i) => casingGeo.attributes.position.getX(i)
+    )
+    const casingTube = new THREE.Mesh(casingGeo, casingMat)
     casingTube.position.set(mastX, 1.12, depthZ / 2 + 0.005)
     boreholeGroup.add(casingTube)
 
+    const cableGeo = new THREE.CylinderGeometry(0.009, 0.009, 2.08, 8, 16)
+    const cableBaseX = Float32Array.from(
+      { length: cableGeo.attributes.position.count },
+      (_, i) => cableGeo.attributes.position.getX(i)
+    )
     const cable = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.009, 0.009, 2.08, 8),
+      cableGeo,
       new THREE.MeshStandardMaterial({ color: 0xdbeafe, metalness: 0.5, roughness: 0.3 })
     )
     cable.position.set(mastX, 1.1, depthZ / 2 + 0.015)
@@ -699,11 +821,35 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
       metalness: 0.4,
       roughness: 0.25,
     })
-    ;[1.82, 1.32, 0.82, 0.34].forEach((py) => {
+    const boreholePods = [1.82, 1.32, 0.82, 0.34].map((py) => {
       const pod = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, 0.08, 10), podMat)
       pod.position.set(mastX, py, depthZ / 2 + 0.02)
       boreholeGroup.add(pod)
+      return { mesh: pod, baseY: py }
     })
+
+    const updateBoreholeShear = (slipY, shearAmp) => {
+      const deformGeo = (geo, baseX, centerY) => {
+        const pos = geo.attributes.position
+        for (let i = 0; i < pos.count; i++) {
+          const wy = pos.getY(i) + centerY
+          pos.setX(i, baseX[i] + boreholeShearOffsetX(wy, slipY, shearAmp))
+        }
+        pos.needsUpdate = true
+        geo.computeVertexNormals()
+      }
+      deformGeo(slotBackGeo, slotBackBaseX, 1.12)
+      deformGeo(casingGeo, casingBaseX, 1.12)
+      deformGeo(cableGeo, cableBaseX, 1.1)
+
+      boreholePods.forEach(({ mesh, baseY }) => {
+        const dx = boreholeShearOffsetX(baseY, slipY, shearAmp)
+        const dxUp = boreholeShearOffsetX(baseY + 0.05, slipY, shearAmp)
+        const dxDn = boreholeShearOffsetX(baseY - 0.05, slipY, shearAmp)
+        mesh.position.x = mastX + dx
+        mesh.rotation.z = -Math.atan2(dxUp - dxDn, 0.1)
+      })
+    }
 
     ;[
       { text: '2m —', y: 1.92 },
@@ -1015,13 +1161,7 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
     })
     trackedDisposables.push(dwellingWallMat, dwellingRoofMat, timberMat, winEmissiveMat)
 
-    const houseSpecs = [
-      { x: 2.82, z: -1.48, rot: 0.08, scale: 0.98 },
-      { x: 3.22, z: -0.42, rot: -0.06, scale: 0.92 },
-      { x: 2.9, z: 0.78, rot: 0.05, scale: 1.04 },
-      { x: 3.36, z: 1.74, rot: -0.1, scale: 0.84 },
-    ]
-    houseSpecs.forEach((hs) => {
+    HOUSE_SPECS.forEach((hs) => {
       const house = createNerDwelling(
         dwellingWallMat,
         dwellingRoofMat,
@@ -1036,77 +1176,117 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
     })
 
     // =========================================================================
-    // 8. HIGH-VISIBILITY MONSOON RAIN, SPLASHES & WEEP-HOLE SEEPAGE SYSTEMS
+    // 8. PHYSICALLY ACCURATE MONSOON RAIN, IMPACT SPLASHES & TORRICELLI SEEPAGE
     // =========================================================================
+    const WORLD_SCALE = 0.44
+    const G_WORLD = 9.81 * WORLD_SCALE
+    const MU_BASE = 0.65
+    const MU_ROAD = 0.55
+    const RESTITUTION_ROCK = 0.22
+    const RESTITUTION_WALL = 0.20
+    const RESTITUTION_RAIL = 0.18
+    const IMPACT_PLUME_THRESHOLD = 0.65
 
-    // A. Wind-slanted monsoon rain streaks (650 streaks, frustumCulled = false)
-    const maxDrops = 650
+    // Deterministic LCG PRNG for reproducible 60 FPS particle physics
+    let rngState = 133742
+    const nextRand = () => {
+      rngState = (Math.imul(1664525, rngState) + 1013904223) >>> 0
+      return rngState / 4294967296
+    }
+
+    const dummy = new THREE.Object3D()
+    const tmpNorm = new THREE.Vector3()
+    const tmpVt = new THREE.Vector3()
+    const tmpAxis = new THREE.Vector3()
+    const tmpDeltaQ = new THREE.Quaternion()
+    const tmpVelDir = new THREE.Vector3()
+    const tmpUp = new THREE.Vector3(0, 1, 0)
+
+    // A. Velocity-aligned monsoon rain streaks (strictly inside footprint, zero cutaway bleed)
+    const maxDrops = 600
     const rainPos = new Float32Array(maxDrops * 2 * 3)
     const dropMeta = Array.from({ length: maxDrops }, () => ({
-      x: (Math.random() - 0.5) * (widthX + 2.4),
-      y: 0.8 + Math.random() * 5.6,
-      z: (Math.random() - 0.5) * (depthZ + 1.6),
-      speed: 5.2 + Math.random() * 3.8,
-      len: 0.34 + Math.random() * 0.24,
+      x: -3.85 + nextRand() * 7.7,
+      y: 2.0 + nextRand() * 4.4,
+      z: -2.5 + nextRand() * 4.96, // strictly behind front cutaway plane (+2.6)
+      baseSpeed: 4.8 + nextRand() * 3.0,
+      len: 0.24 + nextRand() * 0.18,
     }))
     const rainGeo = new THREE.BufferGeometry()
     rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPos, 3))
     const rainMat = new THREE.LineBasicMaterial({
-      color: 0xb8dcff,
+      color: 0xc2d8ee,
       transparent: true,
-      opacity: 0.55,
+      opacity: 0.0,
       depthWrite: false,
     })
     const rainLines = new THREE.LineSegments(rainGeo, rainMat)
     rainLines.frustumCulled = false
     scene.add(rainLines)
 
-    // B. Surface rain splashes on NH-54 asphalt & village roofs (InstancedMesh, frustumCulled = false)
-    const splashCount = 56
-    const splashGeo = new THREE.RingGeometry(0.02, 0.055, 14)
+    // B. Raindrop impact-triggered expanding splash rings (strictly at surface impact point)
+    const splashCount = 72
+    const splashGeo = new THREE.RingGeometry(0.015, 0.042, 14)
     splashGeo.rotateX(-Math.PI / 2)
     const splashMat = new THREE.MeshBasicMaterial({
-      color: 0xe0f2fe,
+      color: 0xdbeafe,
       transparent: true,
-      opacity: 0.55,
+      opacity: 0.36,
       side: THREE.DoubleSide,
       depthWrite: false,
     })
     const splashMesh = new THREE.InstancedMesh(splashGeo, splashMat, splashCount)
     splashMesh.frustumCulled = false
-    const splashMeta = Array.from({ length: splashCount }, (_, i) => {
-      const onRoof = i >= 44
-      const hs = houseSpecs[i % houseSpecs.length]
-      return {
-        x: onRoof ? hs.x + (Math.random() - 0.5) * 0.42 : 1.2 + Math.random() * 0.86,
-        z: onRoof ? hs.z + (Math.random() - 0.5) * 0.32 : (Math.random() - 0.5) * (depthZ - 0.3),
-        y: onRoof ? getTerrainHeight(hs.x, hs.z, 0.4) + 0.48 : 0.778,
-        age: Math.random(),
-        speed: 1.6 + Math.random() * 1.4,
-      }
-    })
+    const splashPool = Array.from({ length: splashCount }, () => ({
+      active: false,
+      x: 0,
+      y: -30,
+      z: 0,
+      age: 0,
+      dur: 0.28,
+    }))
+    let splashCursor = 0
+    const spawnSplash = (x, y, z) => {
+      const sp = splashPool[splashCursor]
+      splashCursor = (splashCursor + 1) % splashCount
+      sp.active = true
+      sp.x = x
+      sp.y = y
+      sp.z = z
+      sp.age = 0
+      sp.dur = 0.22 + nextRand() * 0.12
+    }
     scene.add(splashMesh)
 
-    // C. Retaining wall weep-hole water seepage trickles (LineSegments, frustumCulled = false)
-    const seepageSegs = weepZList.length * 4
-    const seepagePos = new Float32Array(seepageSegs * 2 * 3)
-    const seepageGeo = new THREE.BufferGeometry()
-    seepageGeo.setAttribute('position', new THREE.BufferAttribute(seepagePos, 3))
-    const seepageMat = new THREE.LineBasicMaterial({
+    // C. Retaining Wall Weep-Hole Torricelli Parabolic Seepage Jets
+    const dropletsPerWeep = 7
+    const seepageDropCount = weepZList.length * dropletsPerWeep
+    const seepageDropGeo = new THREE.SphereGeometry(0.011, 6, 6)
+    const seepageDropMat = new THREE.MeshBasicMaterial({
       color: 0x93c5fd,
       transparent: true,
-      opacity: 0.0,
+      opacity: 0.52,
       depthWrite: false,
     })
-    const seepageLines = new THREE.LineSegments(seepageGeo, seepageMat)
-    seepageLines.frustumCulled = false
-    scene.add(seepageLines)
+    const seepageMesh = new THREE.InstancedMesh(seepageDropGeo, seepageDropMat, seepageDropCount)
+    seepageMesh.frustumCulled = false
+    const seepageDrops = Array.from({ length: seepageDropCount }, (_, i) => ({
+      active: false,
+      weepIdx: i % weepZList.length,
+      x: WALL_COLLIDER.maxX,
+      y: 0.8,
+      z: weepZList[i % weepZList.length],
+      vx: 0,
+      vy: 0,
+      delay: nextRand() * 0.45,
+    }))
+    scene.add(seepageMesh)
 
     // =========================================================================
-    // 9. MULTI-STAGE LANDSLIDE, SLIP PLANE, TENSION CRACKS, DEBRIS & MUDFLOW
+    // 9. RIGID-BODY ROCKFALL, IMPACT PLUMES, SLIP PLANE & COHESIVE MUDFLOW
     // =========================================================================
 
-    // A. Glowing dashed rotational slip-surface arc + "SLIP PLANE" label
+    // A. Dashed rotational slip-surface arc + "SLIP PLANE" label
     const slipPointsCount = 30
     const slipGeo = new THREE.BufferGeometry()
     slipGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(slipPointsCount * 3), 3))
@@ -1157,21 +1337,21 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
     crackLines.frustumCulled = false
     scene.add(crackLines)
 
-    // C. Active GPU-Instanced Rockfall & Debris Avalanche (128 deformed rock/mud clods, frustumCulled = false)
-    const debrisCount = 128
-    const debrisGeo = new THREE.IcosahedronGeometry(0.072, 1)
+    // C. Rigid-Body Rockfall & Landslide Debris Pool (144 GPU-instanced particles)
+    const debrisCount = 144
+    const debrisGeo = new THREE.IcosahedronGeometry(1.0, 1)
     const dPos = debrisGeo.attributes.position
     for (let i = 0; i < dPos.count; i++) {
-      const f = 0.78 + hash2(i * 3.1, i * 1.7) * 0.44
-      dPos.setXYZ(i, dPos.getX(i) * f * 1.2, dPos.getY(i) * f * 0.82, dPos.getZ(i) * f)
+      const f = 0.78 + hash2(i * 3.1, i * 1.7) * 0.42
+      dPos.setXYZ(i, dPos.getX(i) * f, dPos.getY(i) * f * 0.84, dPos.getZ(i) * f)
     }
     debrisGeo.computeVertexNormals()
     const debrisMat = new THREE.MeshStandardMaterial({
       map: rockPBR.map,
       bumpMap: rockPBR.bumpMap,
       bumpScale: 0.05,
-      color: 0x76604c,
-      roughness: 0.72,
+      color: 0xffffff,
+      roughness: 0.74,
       flatShading: true,
     })
     const debrisMesh = new THREE.InstancedMesh(debrisGeo, debrisMat, debrisCount)
@@ -1179,30 +1359,80 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
     debrisMesh.receiveShadow = true
     debrisMesh.frustumCulled = false
 
-    const dummy = new THREE.Object3D()
-    const debrisState = Array.from({ length: debrisCount }, (_, i) => ({
-      x: -1.45 + Math.random() * 1.65,
-      z: -0.55 + Math.random() * 2.35, // concentrated in active failure chute above road
-      vx: 0.55 + Math.random() * 1.25,
-      vz: (Math.random() - 0.5) * 0.22,
-      rotSpeed: (Math.random() - 0.5) * 8,
-      rot: Math.random() * Math.PI,
-      scale: 0.5 + Math.random() * 1.05,
-      phase: i / debrisCount,
-      settled: false,
-      settleTimer: 0,
-    }))
+    const DEBRIS_COLORS = [
+      new THREE.Color(0x7c7468), // angular boulder
+      new THREE.Color(0x5b6068), // fractured shale chunk
+      new THREE.Color(0x4b3626), // wet mud clod
+    ]
+    const debrisPool = Array.from({ length: debrisCount }, (_, i) => {
+      const kind = i % 3
+      const radius =
+        kind === 0
+          ? 0.052 + nextRand() * 0.032
+          : kind === 1
+            ? 0.040 + nextRand() * 0.024
+            : 0.044 + nextRand() * 0.026
+      const shapeScale =
+        kind === 0
+          ? new THREE.Vector3(1.1, 0.92, 1.0)
+          : kind === 1
+            ? new THREE.Vector3(1.22, 0.62, 0.95)
+            : new THREE.Vector3(1.05, 0.8, 1.05)
+      debrisMesh.setColorAt(i, DEBRIS_COLORS[kind])
+      return {
+        active: false,
+        settled: false,
+        pos: new THREE.Vector3(0, -30, 0),
+        vel: new THREE.Vector3(),
+        quat: new THREE.Quaternion(),
+        angVel: new THREE.Vector3(),
+        radius,
+        mass: (4 / 3) * Math.PI * radius * radius * radius * (kind === 2 ? 1.8 : 2.5),
+        age: 0,
+        settleAge: 0,
+        fadeScale: 0,
+        kind,
+        shapeScale,
+      }
+    })
+    if (debrisMesh.instanceColor) debrisMesh.instanceColor.needsUpdate = true
     scene.add(debrisMesh)
 
-    // D. Wet Mudflow Slurry Lobe creeping over retaining wall onto NH-54 asphalt (Critical)
-    const mudLobeGeo = new THREE.PlaneGeometry(1.95, 1.55, 22, 14)
+    // 1D talus backfill height buffer along Z behind the retaining wall
+    const BACKFILL_BINS = 24
+    const backfillHeight = new Float32Array(BACKFILL_BINS)
+    const zToBackfillBin = (z) => {
+      const u = (z + depthZ / 2) / depthZ
+      return Math.max(0, Math.min(BACKFILL_BINS - 1, Math.floor(u * BACKFILL_BINS)))
+    }
+    const getTalusSlopeHeight = (x, z, tiltDeg) => {
+      const baseH = getTerrainHeight(x, z, tiltDeg)
+      if (x <= 0.15 || x > WALL_COLLIDER.minX + 0.02) return baseH
+      const bin = zToBackfillBin(z)
+      const talus = backfillHeight[bin]
+      if (talus <= 0.001) return baseH
+      const t = Math.max(0, Math.min(1, (x - 0.15) / (WALL_COLLIDER.minX - 0.15)))
+      return baseH + talus * t * t
+    }
+
+    // D. Cohesive Wet Mudflow Runout Lobe (strictly hugs wall crest & NH-54 asphalt, no pink glow)
+    const mudLobeGeo = new THREE.PlaneGeometry(1.0, 1.0, 28, 16)
     mudLobeGeo.rotateX(-Math.PI / 2)
+    const mudBaseUV = Float32Array.from(
+      { length: mudLobeGeo.attributes.position.count * 2 },
+      (_, idx) => {
+        const vi = Math.floor(idx / 2)
+        return idx % 2 === 0
+          ? mudLobeGeo.attributes.position.getX(vi) + 0.5 // u in [0, 1]
+          : mudLobeGeo.attributes.position.getZ(vi) * 2.0 // v in [-1, 1]
+      }
+    )
     const mudLobeMat = new THREE.MeshStandardMaterial({
-      color: 0x3e2b1d,
+      color: 0x3b281a,
       bumpMap: terrainPBR.bumpMap,
-      bumpScale: 0.06,
-      roughness: 0.2,
-      metalness: 0.08,
+      bumpScale: 0.055,
+      roughness: 0.18,
+      metalness: 0.06,
       transparent: true,
       opacity: 0.0,
       polygonOffset: true,
@@ -1210,48 +1440,107 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
     })
     const mudLobeMesh = new THREE.Mesh(mudLobeGeo, mudLobeMat)
     mudLobeMesh.receiveShadow = true
+    mudLobeMesh.visible = false
     scene.add(mudLobeMesh)
 
-    // E. Impact Dust / Mud-Spray Plume at retaining wall & road (InstancedMesh, frustumCulled = false)
-    const plumeCount = 36
-    const plumeGeo = new THREE.SphereGeometry(0.11, 8, 8)
-    const plumeMat = new THREE.MeshBasicMaterial({
-      color: 0x8b7e72,
-      transparent: true,
-      opacity: 0.24,
-      depthWrite: false,
-    })
-    const plumeMesh = new THREE.InstancedMesh(plumeGeo, plumeMat, plumeCount)
-    plumeMesh.frustumCulled = false
-    const plumeMeta = Array.from({ length: plumeCount }, () => ({
-      x: 1.08 + Math.random() * 0.72,
-      z: -0.45 + Math.random() * 2.1,
-      age: Math.random(),
-      speed: 0.45 + Math.random() * 0.55,
-      baseScale: 0.6 + Math.random() * 0.9,
-    }))
-    scene.add(plumeMesh)
+    // E. Impact-Driven Dust & Mud Spray Plumes (soft radial ShaderMaterial Points, zero static puffs)
+    const plumeCount = 72
+    const plumePositions = new Float32Array(plumeCount * 3)
+    const plumeSizes = new Float32Array(plumeCount)
+    const plumeAlphas = new Float32Array(plumeCount)
+    const plumeColors = new Float32Array(plumeCount * 3)
+    const plumeGeo = new THREE.BufferGeometry()
+    plumeGeo.setAttribute('position', new THREE.BufferAttribute(plumePositions, 3))
+    plumeGeo.setAttribute('aSize', new THREE.BufferAttribute(plumeSizes, 1))
+    plumeGeo.setAttribute('aAlpha', new THREE.BufferAttribute(plumeAlphas, 1))
+    plumeGeo.setAttribute('aColor', new THREE.BufferAttribute(plumeColors, 3))
 
-    // F. Subtle Pulsing Crimson Hazard Strip along threatened NH-54 road section (Critical)
-    const hazardStripGeo = new THREE.PlaneGeometry(0.96, 2.35)
-    hazardStripGeo.rotateX(-Math.PI / 2)
-    const hazardStripMat = new THREE.MeshBasicMaterial({
-      color: 0xe5484d,
+    const plumeMat = new THREE.ShaderMaterial({
       transparent: true,
-      opacity: 0.0,
       depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -4,
+      uniforms: {
+        uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
+      },
+      vertexShader: `
+        attribute float aSize;
+        attribute float aAlpha;
+        attribute vec3 aColor;
+        varying float vAlpha;
+        varying vec3 vColor;
+        uniform float uPixelRatio;
+        void main() {
+          vAlpha = aAlpha;
+          vColor = aColor;
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = aSize * uPixelRatio * (180.0 / max(1.0, -mvPosition.z));
+          gl_Position = projectionMatrix * mvPosition;
+        }
+      `,
+      fragmentShader: `
+        varying float vAlpha;
+        varying vec3 vColor;
+        void main() {
+          if (vAlpha <= 0.004) discard;
+          vec2 uv = gl_PointCoord - vec2(0.5);
+          float d = length(uv) * 2.0;
+          if (d > 1.0) discard;
+          float soft = pow(1.0 - d * d, 2.0);
+          gl_FragColor = vec4(vColor, soft * vAlpha);
+        }
+      `,
     })
-    const hazardStrip = new THREE.Mesh(hazardStripGeo, hazardStripMat)
-    hazardStrip.position.set(1.64, 0.776, 0.55)
-    scene.add(hazardStrip)
+    const plumePoints = new THREE.Points(plumeGeo, plumeMat)
+    plumePoints.frustumCulled = false
+    scene.add(plumePoints)
+
+    const plumePool = Array.from({ length: plumeCount }, () => ({
+      active: false,
+      pos: new THREE.Vector3(0, -30, 0),
+      vel: new THREE.Vector3(),
+      age: 0,
+      life: 0.7,
+      baseSize: 0.25,
+      r: 0.55,
+      g: 0.48,
+      b: 0.42,
+    }))
+    let plumeCursor = 0
+    const spawnImpactPlume = (x, y, z, nx, ny, nz, impactSpeed, isWet) => {
+      const count = impactSpeed > 1.8 ? 4 : 2
+      for (let k = 0; k < count; k++) {
+        const pm = plumePool[plumeCursor]
+        plumeCursor = (plumeCursor + 1) % plumeCount
+        pm.active = true
+        pm.pos.set(
+          x + (nextRand() - 0.5) * 0.06,
+          y + 0.02 + nextRand() * 0.04,
+          z + (nextRand() - 0.5) * 0.06
+        )
+        const spd = Math.min(1.6, 0.35 + impactSpeed * 0.35) * (0.65 + nextRand() * 0.7)
+        pm.vel.set(
+          nx * spd + (nextRand() - 0.5) * 0.55,
+          Math.max(0.35, ny * spd + 0.35 + nextRand() * 0.45),
+          nz * spd + (nextRand() - 0.5) * 0.55
+        )
+        pm.age = 0
+        pm.life = 0.55 + nextRand() * 0.45
+        pm.baseSize = 0.16 + Math.min(0.22, impactSpeed * 0.08) + nextRand() * 0.08
+        if (isWet) {
+          pm.r = 0.36
+          pm.g = 0.27
+          pm.b = 0.20
+        } else {
+          pm.r = 0.58
+          pm.g = 0.53
+          pm.b = 0.47
+        }
+      }
+    }
 
     trackedDisposables.push(
-      splashGeo, splashMat, seepageGeo, seepageMat,
+      splashGeo, splashMat, seepageDropGeo, seepageDropMat,
       scarpGeo, scarpMat, crackGeo, crackMat,
-      mudLobeGeo, mudLobeMat, plumeGeo, plumeMat,
-      hazardStripGeo, hazardStripMat
+      mudLobeGeo, mudLobeMat, plumeGeo, plumeMat
     )
 
     // Geometry updater
@@ -1281,9 +1570,9 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
       geo.computeVertexNormals()
     }
 
-    const updateDynamicTerrainAndOverlays = (tiltVal, moistureVal, tSec, isFault, riskLevel, mudProgress) => {
+    const updateDynamicTerrainAndOverlays = (tiltVal, waterTableNorm, tSec, isFault, riskLevel, mudProgress) => {
       const effTilt = isFault ? 0.4 : tiltVal
-      const satFrac = Math.min(1, Math.max(0.08, (isFault ? 38 : moistureVal) / 100))
+      const satFrac = Math.min(1, Math.max(0.08, isFault ? 0.38 : waterTableNorm))
 
       // 1. Displace 96x96 terrain + AO + moisture darkening
       const tPos = terrainGeo.attributes.position
@@ -1345,7 +1634,7 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
       updateWall(leftWallGeo, 36, (u) => [-widthX / 2, -depthZ / 2 + u * depthZ], effTilt, satFrac, isFault, 'x')
       updateWall(rightWallGeo, 36, (u) => [widthX / 2, -depthZ / 2 + u * depthZ], effTilt, satFrac, isFault, 'x')
 
-      // 3. Water Table Overlay & Phreatic Line
+      // 3. Water Table Overlay & Phreatic Line (driven by hydraulic-lag waterTableNorm)
       waterWedge.visible = !isFault
       phreaticLineMat.color.setHex(isFault ? 0x94a3b8 : 0x5eead4)
       waterLabelObj.sprite.visible = true
@@ -1355,7 +1644,7 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
       for (let i = 0; i <= wallSegH; i++) {
         const x = -widthX / 2 + (i / wallSegH) * widthX
         const maxH = getTerrainHeight(x, depthZ / 2, effTilt) - 0.08
-        const wave = reducedMotion || isFault ? 0 : Math.sin(tSec * 2.1 + x * 1.1) * 0.018
+        const wave = reducedMotion || isFault ? 0 : Math.sin(tSec * 2.1 + x * 1.1) * 0.014
         const wy = Math.min(maxH, Math.max(0.08, maxH * (0.18 + satFrac * 0.72) + wave))
         wPos.setXYZ(i * 2, x, wy, depthZ / 2 + 0.028)
         wPos.setXYZ(i * 2 + 1, x, 0.0, depthZ / 2 + 0.028)
@@ -1371,15 +1660,15 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
       waterLabelObj.sprite.position.set(lblX, lblY, depthZ / 2 + 0.16)
 
       // 4. Slip-surface rotational arc + "SLIP PLANE" label (High / Critical)
+      const x0 = -2.35
+      const x1 = 1.04
+      const y0 = getTerrainHeight(x0, depthZ / 2, effTilt)
+      const y1 = getTerrainHeight(x1, depthZ / 2, effTilt)
       const showSlip = !isFault && (riskLevel === 'High' || riskLevel === 'Critical' || effTilt >= 2.2)
       slipLine.visible = showSlip
       slipLabelObj.sprite.visible = showSlip
       if (showSlip) {
         const sPos = slipGeo.attributes.position
-        const x0 = -2.35
-        const x1 = 1.04
-        const y0 = getTerrainHeight(x0, depthZ / 2, effTilt)
-        const y1 = getTerrainHeight(x1, depthZ / 2, effTilt)
         for (let i = 0; i < slipPointsCount; i++) {
           const u = i / (slipPointsCount - 1)
           const x = x0 + (x1 - x0) * u
@@ -1396,6 +1685,10 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
         slipLabelObj.sprite.position.set(midX, Math.max(0.45, midY), depthZ / 2 + 0.22)
       }
 
+      // Compute exact slip-plane elevation at the borehole X coordinate for S-curve shear
+      const uMast = (mastX - x0) / (x1 - x0)
+      const slipYAtMast = Math.max(0.45, y0 + (y1 - y0) * uMast - Math.sin(uMast * Math.PI) * 0.92)
+
       // 5. Upper-slope mud scarp & tension cracks conformed to live terrain
       if (scarpMat.opacity > 0.01) {
         const scPos = scarpGeo.attributes.position
@@ -1411,7 +1704,6 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
         scPos.needsUpdate = true
         scarpMesh.position.set(cx, 0, cz)
 
-        // Jagged tension fissures near upper crown of failure zone
         const cArr = crackGeo.attributes.position.array
         let cIdx = 0
         for (let k = 0; k < 3; k++) {
@@ -1433,26 +1725,29 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
         crackGeo.attributes.position.needsUpdate = true
       }
 
-      // 6. Wet Mudflow Slurry Lobe creeping over retaining wall onto NH-54 asphalt
+      // 6. Cohesive Viscous Mudflow Runout Lobe (strictly hugs getSurfaceHeight + 0.04, zero wall clip)
       if (mudProgress > 0.01) {
         const mPos = mudLobeGeo.attributes.position
-        const startX = -0.15
-        const endX = 0.92 + mudProgress * 1.12 // creeps from wall across road lanes
+        const startX = 0.28
+        const endX = Math.min(GUARDRAIL_COLLIDER.minX - 0.04, 0.92 + mudProgress * 1.12)
         const cz = 0.62
         for (let i = 0; i < mPos.count; i++) {
-          const u = (mPos.getX(i) + 1.95 / 2) / 1.95 // 0..1 along flow
-          const v = mPos.getZ(i) / (1.55 / 2) // -1..1 across width
+          const u = mudBaseUV[i * 2]       // 0..1 along flow
+          const v = mudBaseUV[i * 2 + 1]   // -1..1 across width
           const wx = startX + u * (endX - startX)
-          // Fan wider as it spills onto road
-          const fanWidth = 0.48 + u * 0.38 * mudProgress
+          const fanWidth = 0.36 + u * 0.42 * mudProgress
           const wz = cz + v * fanWidth
-          const baseH = getDebrisSurfaceHeight(wx, wz, effTilt, true)
-          const dome = Math.max(0, 1 - v * v) * 0.065 * mudProgress
-          mPos.setXYZ(i, wx, baseH + dome + 0.014, wz)
+          // Strictly hug highest solid surface (terrain -> retaining wall top deck -> highway asphalt)
+          const surfH = getSurfaceHeight(wx, wz, effTilt)
+          const edgeTaper = Math.max(0, 1 - v * v) * Math.sin(Math.min(1, u * 1.15) * Math.PI * 0.85)
+          const lobeThickness = 0.04 + edgeTaper * 0.045 * mudProgress
+          mPos.setXYZ(i, wx, surfH + lobeThickness, wz)
         }
         mPos.needsUpdate = true
         mudLobeGeo.computeVertexNormals()
       }
+
+      return slipYAtMast
     }
 
     const resize = () => {
@@ -1466,13 +1761,18 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
     const ro = new ResizeObserver(resize)
     ro.observe(container)
 
+    const initMoist = Math.min(1, Math.max(0.08, (telemetryRef.current.moisture || 35) / 100))
     const state = {
       rain: telemetryRef.current.rain,
       moisture: telemetryRef.current.moisture,
       tilt: telemetryRef.current.tilt,
       vibration: telemetryRef.current.vibration,
+      waterTableNorm: initMoist,
       mudProgress: 0,
       scarpAlpha: 0,
+      spawnAccum: 0,
+      mastTiltRad: 0,
+      mastTiltVel: 0,
       t: 0,
     }
 
@@ -1480,15 +1780,52 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
     const stormFogCol = new THREE.Color(0x111722)
     const curFogCol = new THREE.Color()
 
+    const spawnDebrisParticle = (tier, effTilt) => {
+      let slot = null
+      for (let i = 0; i < debrisCount; i++) {
+        if (!debrisPool[i].active) {
+          slot = debrisPool[i]
+          break
+        }
+      }
+      if (!slot) return
+
+      // Spawn from upper slope failure scarp above slip-plane crown
+      const sx = -1.55 + nextRand() * 1.05
+      const sz = -0.35 + nextRand() * 1.85
+      const sy = getTerrainHeight(sx, sz, effTilt) + slot.radius + 0.04
+
+      slot.active = true
+      slot.settled = false
+      slot.age = 0
+      slot.settleAge = 0
+      slot.fadeScale = 0.18
+      slot.pos.set(sx, sy, sz)
+
+      const initVx =
+        tier === 'Critical'
+          ? 0.95 + nextRand() * 0.95
+          : tier === 'High'
+            ? 0.45 + nextRand() * 0.55
+            : 0.12 + nextRand() * 0.22
+      const initVy = tier === 'Critical' ? 0.18 + nextRand() * 0.28 : 0.05 + nextRand() * 0.12
+      const initVz = (nextRand() - 0.5) * 0.28
+      slot.vel.set(initVx, initVy, initVz)
+      slot.quat.setFromEuler(
+        new THREE.Euler(nextRand() * Math.PI, nextRand() * Math.PI, nextRand() * Math.PI)
+      )
+      slot.angVel.set((nextRand() - 0.5) * 3, (nextRand() - 0.5) * 3, -(1.5 + nextRand() * 3.5))
+    }
+
     let rafId = 0
     let lastTime = performance.now()
 
     const animate = (now) => {
-      const dt = Math.min(0.05, (now - lastTime) / 1000)
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000))
       lastTime = now
 
       const target = telemetryRef.current
-      const k = reducedMotion ? 1 : 1 - Math.exp(-dt * 4.8)
+      const k = reducedMotion ? 1 : 1 - Math.exp(-dt * 4.2)
       state.rain += (target.rain - state.rain) * k
       state.moisture += (target.moisture - state.moisture) * k
       state.tilt += (target.tilt - state.tilt) * k
@@ -1498,16 +1835,33 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
       const isCritical = !target.isFault && (target.riskLevel === 'Critical' || target.riskScore >= 80 || state.tilt >= 3.8)
       const isHigh = !target.isFault && (target.riskLevel === 'High' || isCritical)
       const isModerate = !target.isFault && target.riskLevel === 'Moderate'
+      const effTilt = target.isFault ? 0.4 : state.tilt
 
-      // Smoothly interpolate mudflow lobe & tension scarp visibility
-      const targetMud = isCritical ? 1.0 : 0.0
+      // 1. GEOTECHNICAL HYDRO-MECHANICAL COUPLING (Hydraulic Lag ~1.8s, Pore Pressure ru, Coulomb muEff)
+      const rainNorm = target.isFault ? 0 : Math.min(1, state.rain / 80)
+      const targetWaterNorm = target.isFault
+        ? 0.38
+        : Math.min(1, Math.max(0.08, state.moisture / 100 + rainNorm * 0.08))
+      const kWater = reducedMotion ? 1 : 1 - Math.exp(-dt / 1.8)
+      state.waterTableNorm += (targetWaterNorm - state.waterTableNorm) * kWater
+
+      const ru = target.isFault
+        ? 0.1
+        : Math.min(0.75, Math.max(0.0, (state.waterTableNorm - 0.18) * 0.92))
+      const muEff = MU_BASE * (1 - 0.85 * ru) // 0.65 dry -> ~0.236 near full saturation
+
+      // Smooth mudflow runout progress (~2.5s advance in Critical, ~4.0s recession otherwise; never pops)
+      if (isCritical) {
+        state.mudProgress = Math.min(1, state.mudProgress + dt / 2.5)
+      } else {
+        state.mudProgress = Math.max(0, state.mudProgress - dt / 4.0)
+      }
       const targetScarp = isCritical ? 0.78 : isHigh ? 0.42 : 0.0
-      state.mudProgress += (targetMud - state.mudProgress) * (reducedMotion ? 1 : 1 - Math.exp(-dt * 2.2))
-      state.scarpAlpha += (targetScarp - state.scarpAlpha) * (reducedMotion ? 1 : 1 - Math.exp(-dt * 3.0))
+      state.scarpAlpha += (targetScarp - state.scarpAlpha) * (reducedMotion ? 1 : 1 - Math.exp(-dt * 2.4))
 
       scarpMat.opacity = state.scarpAlpha
       crackMat.opacity = state.scarpAlpha * 0.9
-      mudLobeMat.opacity = state.mudProgress * 0.88
+      mudLobeMat.opacity = state.mudProgress * 0.92
       mudLobeMesh.visible = state.mudProgress > 0.01
 
       // Smooth camera preset glide
@@ -1521,12 +1875,11 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
       }
 
       // Dynamic Storm Mood & Wet Surface Gloss Response
-      const rainNorm = target.isFault ? 0 : Math.min(1, state.rain / 70)
-      const wetNorm = target.isFault ? 0 : Math.min(1, Math.max(rainNorm, (state.moisture - 45) / 50))
-      roadMat.roughness = 0.88 - wetNorm * 0.68          // glistening wet asphalt (0.20)
-      retainingWallMat.roughness = 0.9 - wetNorm * 0.52  // damp sheen on concrete (0.38)
-      terrainMat.roughness = 0.92 - wetNorm * 0.46       // saturated slope sheen (0.46)
-      keyLight.intensity = 1.85 - rainNorm * 0.58        // overcast storm dimming
+      const wetNorm = target.isFault ? 0 : Math.min(1, Math.max(rainNorm, (state.waterTableNorm - 0.42) / 0.52))
+      roadMat.roughness = 0.88 - wetNorm * 0.68
+      retainingWallMat.roughness = 0.9 - wetNorm * 0.52
+      terrainMat.roughness = 0.92 - wetNorm * 0.46
+      keyLight.intensity = 1.85 - rainNorm * 0.58
       hemiLight.intensity = 0.58 + rainNorm * 0.22
       fog.density = 0.026 + rainNorm * 0.018
       curFogCol.copy(clearFogCol).lerp(stormFogCol, rainNorm)
@@ -1545,41 +1898,64 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
             : 1.5
       slipMat.color.setHex(isCritical ? 0xe5484d : 0xe07b39)
 
-      // Pulsing crimson highway hazard strip at Critical risk
-      hazardStripMat.opacity =
-        isCritical ? (reducedMotion ? 0.28 : 0.14 + 0.18 * Math.abs(Math.sin(state.t * 4.5))) : 0.0
-
-      updateDynamicTerrainAndOverlays(
+      const slipYAtMast = updateDynamicTerrainAndOverlays(
         state.tilt,
-        state.moisture,
+        state.waterTableNorm,
         state.t,
         target.isFault,
         target.riskLevel,
         state.mudProgress
       )
 
-      // Amplified Telemetry Mast Downslope Lean + High-Frequency Micro-Tremor
-      const mastY = getTerrainHeight(mastX, mastZ, target.isFault ? 0.4 : state.tilt)
+      // 2. SECOND-ORDER DAMPED SPRING MAST DYNAMICS + SUBSURFACE BOREHOLE S-CURVE SHEAR
+      const targetTiltRad = target.isFault ? 0 : (Math.min(24, state.tilt * 3.4) * Math.PI) / 180
+      const seismicImpulse =
+        !reducedMotion && !target.isFault && (isHigh || state.vibration > 0.14)
+          ? (Math.sin(state.t * 37) * 0.6 + Math.cos(state.t * 53) * 0.4) *
+            Math.min(3.2, 0.35 + state.vibration * 2.8)
+          : 0
+      if (reducedMotion) {
+        state.mastTiltRad = targetTiltRad
+        state.mastTiltVel = 0
+      } else {
+        const stiffness = 28.0
+        const damping = 6.2
+        const acc = stiffness * (targetTiltRad - state.mastTiltRad) - damping * state.mastTiltVel + seismicImpulse
+        state.mastTiltVel += acc * dt
+        state.mastTiltRad += state.mastTiltVel * dt
+      }
+
+      const boreholeShearAmp = target.isFault
+        ? 0
+        : Math.min(0.14, Math.max(0, state.mastTiltRad * 0.34))
+      updateBoreholeShear(slipYAtMast, boreholeShearAmp)
+
+      const mastY = getTerrainHeight(mastX, mastZ, effTilt)
+      const collarShearX = boreholeShearOffsetX(mastY, slipYAtMast, boreholeShearAmp)
       const tremorAmp =
         !reducedMotion && !target.isFault && (isHigh || state.vibration > 0.18)
-          ? Math.min(0.065, 0.014 + state.vibration * 0.055)
+          ? Math.min(0.032, 0.006 + state.vibration * 0.025)
           : 0
       const tremorX = tremorAmp ? Math.sin(state.t * 58) * tremorAmp : 0
       const tremorZ = tremorAmp ? Math.cos(state.t * 47) * tremorAmp * 0.6 : 0
-      mastGroup.position.set(mastX + tremorX, mastY - 0.04, mastZ + tremorZ)
-      const visualTiltDeg = target.isFault ? 0 : Math.min(26, state.tilt * 3.6)
-      mastGroup.rotation.z = -(visualTiltDeg * Math.PI) / 180
+      mastGroup.position.set(mastX + collarShearX + tremorX, mastY - 0.04, mastZ + tremorZ)
+      mastGroup.rotation.z = -state.mastTiltRad
 
       if (!reducedMotion) {
         anemometerGroup.rotation.y += dt * (2.2 + state.rain * 0.16)
       }
 
-      // 1. Update Wind-Slanted Monsoon Rain Streaks (0 -> 650 streaks)
+      // Smoothly gusting wind vector (used by rain streaks and impact dust plumes)
+      const windX = -(0.95 + rainNorm * 1.45) + Math.sin(state.t * 0.65) * 0.35
+      const windZ = Math.cos(state.t * 0.48) * 0.22
+
+      // 3. PHYSICALLY ACCURATE MONSOON RAIN & STRICT SURFACE TERMINATION
       const activeDrops =
-        target.isFault || state.rain < 1.5
+        target.isFault || state.rain < 1.2
           ? 0
-          : Math.min(maxDrops, Math.max(45, Math.round((state.rain / 70) * maxDrops)))
-      rainMat.opacity = activeDrops > 0 ? 0.35 + rainNorm * 0.4 : 0.0
+          : Math.min(maxDrops, Math.max(36, Math.round((state.rain / 80) * maxDrops)))
+      // Atmospheric restraint: 0.14 in light rain -> 0.38 in 80+ mm/hr monsoon
+      rainMat.opacity = activeDrops > 0 ? 0.14 + rainNorm * 0.24 : 0.0
 
       const rArr = rainGeo.attributes.position.array
       for (let i = 0; i < maxDrops; i++) {
@@ -1590,52 +1966,79 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
           continue
         }
         const d = dropMeta[i]
+        const vy = d.baseSpeed * (0.85 + rainNorm * 0.78)
+        tmpVelDir.set(windX, -vy, windZ)
+        const speedMag = tmpVelDir.length()
         if (!reducedMotion) {
-          const speedMul = 0.85 + rainNorm * 0.9
-          d.y -= dt * d.speed * speedMul
-          d.x -= dt * (1.45 * speedMul) // ~15 deg wind slant
-          const gx = Math.max(-4, Math.min(4, d.x))
-          const gz = Math.max(-2.6, Math.min(2.6, d.z))
-          const ground = getTerrainHeight(gx, gz, state.tilt)
-          if (d.y < ground) {
-            d.y = 4.6 + Math.random() * 2.0
-            d.x = (Math.random() - 0.5) * (widthX + 2.4) + 0.9
-            d.z = (Math.random() - 0.5) * (depthZ + 1.4)
-          }
+          d.x += windX * dt
+          d.y -= vy * dt
+          d.z += windZ * dt
         }
-        const streakLen = d.len * (0.85 + rainNorm * 0.65)
+
+        const outOfFootprint = d.x < -3.96 || d.x > 3.96 || d.z < -2.56 || d.z >= 2.52
+        const surfY = outOfFootprint ? 0 : getSurfaceHeight(d.x, d.z, effTilt)
+
+        if (outOfFootprint || d.y <= surfY) {
+          if (!outOfFootprint && d.y <= surfY && !reducedMotion && state.rain > 8) {
+            spawnSplash(d.x, surfY + 0.02, d.z)
+          }
+          d.x = -3.85 + nextRand() * 7.7
+          d.y = 4.6 + nextRand() * 1.9
+          d.z = -2.5 + nextRand() * 4.96
+          rArr[idx + 1] = -30
+          rArr[idx + 4] = -30
+          continue
+        }
+
+        // Align razor-thin streak strictly along normalize(vel), clamped above surface so zero subterranean bleed
+        const invMag = 1 / Math.max(0.001, speedMag)
+        const dx = tmpVelDir.x * invMag
+        const dy = tmpVelDir.y * invMag
+        const dz = tmpVelDir.z * invMag
+        const streakLen = d.len * (0.75 + rainNorm * 0.55)
+
+        let headX = d.x + dx * streakLen
+        let headY = d.y + dy * streakLen
+        let headZ = d.z + dz * streakLen
+        if (headY < surfY) {
+          const frac = Math.max(0, (d.y - surfY) / Math.max(0.001, d.y - headY))
+          headX = d.x + dx * streakLen * frac
+          headY = surfY
+          headZ = d.z + dz * streakLen * frac
+        }
+
         rArr[idx] = d.x
         rArr[idx + 1] = d.y
         rArr[idx + 2] = d.z
-        rArr[idx + 3] = d.x - streakLen * 0.27
-        rArr[idx + 4] = d.y - streakLen
-        rArr[idx + 5] = d.z
+        rArr[idx + 3] = headX
+        rArr[idx + 4] = headY
+        rArr[idx + 5] = headZ
       }
       rainGeo.attributes.position.needsUpdate = true
 
-      // 2. Surface Rain Splashes on Asphalt & Roofs (when rain > 15 mm/hr)
-      const showSplashes = !target.isFault && state.rain > 15
-      splashMat.opacity = showSplashes ? 0.25 + rainNorm * 0.35 : 0.0
+      // 4. UPDATE IMPACT-TRIGGERED RAIN SPLASH RINGS
       for (let i = 0; i < splashCount; i++) {
-        if (!showSplashes) {
+        const sp = splashPool[i]
+        if (!sp.active) {
           dummy.position.set(0, -30, 0)
           dummy.scale.setScalar(0.001)
           dummy.updateMatrix()
           splashMesh.setMatrixAt(i, dummy.matrix)
           continue
         }
-        const sp = splashMeta[i]
         if (!reducedMotion) {
-          sp.age += dt * sp.speed
-          if (sp.age > 1.0) {
-            sp.age = 0
-            if (i < 44) {
-              sp.x = 1.2 + Math.random() * 0.86
-              sp.z = (Math.random() - 0.5) * (depthZ - 0.3)
-            }
+          sp.age += dt
+          if (sp.age >= sp.dur) {
+            sp.active = false
+            dummy.position.set(0, -30, 0)
+            dummy.scale.setScalar(0.001)
+            dummy.updateMatrix()
+            splashMesh.setMatrixAt(i, dummy.matrix)
+            continue
           }
         }
-        const sc = 0.25 + sp.age * 1.45
+        const p = sp.age / sp.dur
+        const sc = 0.25 + p * 1.45
         dummy.position.set(sp.x, sp.y, sp.z)
         dummy.rotation.set(0, 0, 0)
         dummy.scale.set(sc, 1, sc)
@@ -1644,113 +2047,318 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
       }
       splashMesh.instanceMatrix.needsUpdate = true
 
-      // 3. Retaining Wall Weep-Hole Seepage Trickles (High rain or saturation)
-      const showSeepage = !target.isFault && (state.rain >= 25 || state.moisture >= 72)
-      seepageMat.opacity = showSeepage ? 0.45 + wetNorm * 0.3 : 0.0
-      if (showSeepage) {
-        const sArr = seepageGeo.attributes.position.array
-        let sIdx = 0
-        weepZList.forEach((wz, wi) => {
-          for (let seg = 0; seg < 4; seg++) {
-            const t0 = seg / 4
-            const t1 = (seg + 1) / 4
-            const flow = reducedMotion ? 0 : ((state.t * 1.8 + wi * 0.23) % 1) * 0.02
-            const x0 = 1.16 + t0 * 0.14 + flow
-            const x1 = 1.16 + t1 * 0.14 + flow
-            const y0 = 0.8 - t0 * t0 * 0.03
-            const y1 = 0.8 - t1 * t1 * 0.03
-            sArr[sIdx++] = x0
-            sArr[sIdx++] = y0
-            sArr[sIdx++] = wz
-            sArr[sIdx++] = x1
-            sArr[sIdx++] = y1
-            sArr[sIdx++] = wz
+      // 5. WEEP-HOLE TORRICELLI PARABOLIC SEEPAGE JETS (vOut = sqrt(2 * g * dh) * scale)
+      const wallTerrainY = getTerrainHeight(WALL_COLLIDER.minX, 0, effTilt)
+      const waterYAtWall = wallTerrainY * (0.18 + state.waterTableNorm * 0.72)
+      const dh = target.isFault ? 0 : Math.max(0, waterYAtWall - 0.80)
+      const vOut = dh > 0.01 ? Math.sqrt(2 * G_WORLD * dh) * 0.56 : 0
+
+      for (let i = 0; i < seepageDropCount; i++) {
+        const sd = seepageDrops[i]
+        if (!sd.active) {
+          if (dh > 0.01 && !reducedMotion) {
+            sd.delay -= dt
+            if (sd.delay <= 0) {
+              sd.active = true
+              sd.x = WALL_COLLIDER.maxX + 0.005
+              sd.y = 0.80
+              sd.z = weepZList[sd.weepIdx] + (nextRand() - 0.5) * 0.018
+              sd.vx = vOut * (0.85 + nextRand() * 0.3)
+              sd.vy = 0.03 + nextRand() * 0.04
+            }
           }
-        })
-        seepageGeo.attributes.position.needsUpdate = true
+          if (!sd.active) {
+            dummy.position.set(0, -30, 0)
+            dummy.scale.setScalar(0.001)
+            dummy.updateMatrix()
+            seepageMesh.setMatrixAt(i, dummy.matrix)
+            continue
+          }
+        }
+
+        if (!reducedMotion) {
+          sd.vy -= G_WORLD * dt
+          sd.x += sd.vx * dt
+          sd.y += sd.vy * dt
+          if (sd.y <= ROAD_BOUNDS.topY + 0.008) {
+            sd.active = false
+            sd.delay = 0.05 + nextRand() * 0.25
+            dummy.position.set(0, -30, 0)
+            dummy.scale.setScalar(0.001)
+            dummy.updateMatrix()
+            seepageMesh.setMatrixAt(i, dummy.matrix)
+            continue
+          }
+        }
+
+        tmpVelDir.set(sd.vx, sd.vy, 0).normalize()
+        dummy.position.set(sd.x, sd.y, sd.z)
+        dummy.quaternion.setFromUnitVectors(tmpUp, tmpVelDir)
+        dummy.scale.set(0.65, 2.4, 0.65)
+        dummy.updateMatrix()
+        seepageMesh.setMatrixAt(i, dummy.matrix)
+      }
+      seepageMesh.instanceMatrix.needsUpdate = true
+
+      // 6. RIGID-BODY ROCKFALL & LANDSLIDE DEBRIS PHYSICS (SEMI-IMPLICIT EULER)
+      // Decay 1D talus backfill behind retaining wall smoothly when not actively surging
+      const backfillDecay = isCritical ? Math.exp(-dt / 14.0) : Math.exp(-dt / 4.2)
+      for (let b = 0; b < BACKFILL_BINS; b++) {
+        backfillHeight[b] *= backfillDecay
       }
 
-      // 4. Multi-Stage GPU-Instanced Rockfall & Debris Avalanche
-      const activeDebris = target.isFault
-        ? 0
-        : isCritical
-          ? debrisCount
-          : isHigh
-            ? 48
-            : isModerate
-              ? 12
-              : 0
+      // Progressive spawning from upper slope scarp (zero pop-in / pop-out)
+      const spawnRate =
+        target.isFault || reducedMotion
+          ? 0
+          : isCritical
+            ? 32.0
+            : isHigh
+              ? 11.0
+              : isModerate
+                ? 1.5
+                : 0
+      const activeTier = isCritical ? 'Critical' : isHigh ? 'High' : 'Moderate'
+      if (spawnRate > 0) {
+        state.spawnAccum += spawnRate * dt
+        while (state.spawnAccum >= 1.0) {
+          state.spawnAccum -= 1.0
+          spawnDebrisParticle(activeTier, effTilt)
+        }
+      } else {
+        state.spawnAccum = 0
+      }
+
+      const isWetDebris = ru > 0.35 || rainNorm > 0.3
+      const holdDuration = isCritical ? 4.8 : isHigh ? 3.4 : isModerate ? 2.4 : 0.45
 
       for (let i = 0; i < debrisCount; i++) {
-        if (i >= activeDebris) {
+        const d = debrisPool[i]
+        if (!d.active) {
           dummy.position.set(0, -30, 0)
           dummy.scale.setScalar(0.001)
           dummy.updateMatrix()
           debrisMesh.setMatrixAt(i, dummy.matrix)
           continue
         }
-        const d = debrisState[i]
-        const allowSpill = isCritical
-        const maxX = allowSpill ? 2.04 : isHigh ? 0.94 : 0.62
 
-        if (!reducedMotion) {
-          const speedMul = isCritical ? 1.85 : isHigh ? 1.05 : 0.35
-          d.x += dt * d.vx * speedMul
-          d.z += dt * d.vz * speedMul
-          d.rot += dt * d.rotSpeed * speedMul
+        d.age += dt
+        if (!d.settled && d.fadeScale < 1.0) {
+          d.fadeScale = Math.min(1.0, d.fadeScale + dt * 5.5)
+        }
 
-          if (d.x > maxX || Math.abs(d.z) > depthZ * 0.46) {
-            // Brief accumulation pause on highway/wall before recycling
-            d.settleTimer += dt
-            if (d.settleTimer > (allowSpill ? 0.75 : 0.35)) {
-              d.x = -1.55 + Math.random() * 1.45
-              d.z = -0.55 + Math.random() * 2.3
-              d.settleTimer = 0
+        if (!reducedMotion && !d.settled) {
+          const prevX = d.pos.x
+
+          // Semi-implicit Euler integration
+          d.vel.y -= G_WORLD * dt
+          d.pos.addScaledVector(d.vel, dt)
+
+          // Keep inside Z cutaway corridor bounds
+          if (d.pos.z < -depthZ / 2 + 0.12) {
+            d.pos.z = -depthZ / 2 + 0.12
+            d.vel.z = Math.abs(d.vel.z) * 0.3
+          } else if (d.pos.z > depthZ / 2 - 0.12) {
+            d.pos.z = depthZ / 2 - 0.12
+            d.vel.z = -Math.abs(d.vel.z) * 0.3
+          }
+
+          // Determine ground height & normal (terrain + talus wedge behind wall, wall top deck, or NH-54 asphalt)
+          let groundY
+          let activeMu = muEff
+          const onRoadX = d.pos.x > WALL_COLLIDER.maxX && d.pos.x <= ROAD_BOUNDS.maxX
+          const onWallDeckX =
+            d.pos.x >= WALL_COLLIDER.minX - d.radius &&
+            d.pos.x <= WALL_COLLIDER.maxX + d.radius &&
+            d.pos.y - d.radius >= WALL_COLLIDER.topY - 0.03
+
+          if (onWallDeckX) {
+            groundY = WALL_COLLIDER.topY
+            tmpNorm.set(0, 1, 0)
+            activeMu = 0.42
+          } else if (onRoadX) {
+            groundY = ROAD_BOUNDS.topY
+            tmpNorm.set(0, 1, 0)
+            activeMu = MU_ROAD
+          } else {
+            groundY = getTalusSlopeHeight(d.pos.x, d.pos.z, effTilt)
+            getTerrainNormal(d.pos.x, d.pos.z, effTilt, tmpNorm)
+          }
+
+          // Ground / Slope / Road contact + Coulomb friction + True Rolling Rotation
+          let onGround = false
+          if (d.pos.y - d.radius <= groundY) {
+            onGround = true
+            d.pos.y = groundY + d.radius
+            const vN = d.vel.dot(tmpNorm)
+            tmpVt.copy(d.vel).addScaledVector(tmpNorm, -vN)
+
+            if (vN < 0) {
+              const impactSpd = -vN
+              if (onRoadX && impactSpd > IMPACT_PLUME_THRESHOLD) {
+                spawnImpactPlume(d.pos.x, groundY, d.pos.z, 0, 1, 0, impactSpd, isWetDebris)
+              }
+              const vNNew = impactSpd < 0.35 ? 0 : impactSpd * RESTITUTION_ROCK
+              d.vel.copy(tmpVt).addScaledVector(tmpNorm, vNNew)
+            }
+
+            // Slope-normal Coulomb friction + viscous mud drag when saturated
+            const normalAccel = Math.max(0.2, G_WORLD * tmpNorm.y)
+            const vtSpeed = tmpVt.length()
+            if (vtSpeed > 0.0001) {
+              const frictionDecel = activeMu * normalAccel * dt
+              const viscousDrag = ru > 0.45 && !onRoadX ? Math.exp(-0.45 * dt) : 1.0
+              const nextSpeed = Math.max(0, vtSpeed * viscousDrag - frictionDecel)
+              const scale = nextSpeed / vtSpeed
+              tmpVt.multiplyScalar(scale)
+              const vNRem = d.vel.dot(tmpNorm)
+              d.vel.copy(tmpVt).addScaledVector(tmpNorm, vNRem)
+            }
+
+            // True Rolling Rotation: angVel = cross(n, vT) / radius
+            d.angVel.crossVectors(tmpNorm, tmpVt).divideScalar(Math.max(0.02, d.radius))
+
+            // Slight launch kick when cresting off the top of the retaining wall onto NH-54
+            if (onWallDeckX && d.pos.x >= WALL_COLLIDER.maxX - 0.03 && d.vel.x > 0.35 && d.vel.y < 0.25) {
+              d.vel.y += 0.22 + Math.min(0.35, d.vel.x * 0.2)
+            }
+          }
+
+          // Explicit Solid Retaining Wall AABB Collision (zero pass-through anywhere along Z)
+          if (
+            d.pos.x + d.radius > WALL_COLLIDER.minX &&
+            d.pos.x - d.radius < WALL_COLLIDER.maxX &&
+            d.pos.z >= WALL_COLLIDER.minZ &&
+            d.pos.z <= WALL_COLLIDER.maxZ &&
+            d.pos.y - d.radius < WALL_COLLIDER.topY - 0.015
+          ) {
+            if (prevX <= WALL_COLLIDER.minX + 0.04 || d.pos.x < 1.06) {
+              // Uphill back-face impact
+              d.pos.x = WALL_COLLIDER.minX - d.radius
+              const impactSpd = Math.abs(d.vel.x)
+              if (impactSpd > IMPACT_PLUME_THRESHOLD) {
+                spawnImpactPlume(WALL_COLLIDER.minX, d.pos.y, d.pos.z, -1, 0.4, 0, impactSpd, isWetDebris)
+              }
+              d.vel.x = -impactSpd * RESTITUTION_WALL
+              d.vel.y *= 0.45
+              d.vel.z *= 0.55
+
+              // Accumulate talus backfill ramp behind the wall
+              const bin = zToBackfillBin(d.pos.z)
+              const wallBaseY = getTerrainHeight(WALL_COLLIDER.minX, d.pos.z, effTilt)
+              const maxTalus = isCritical
+                ? Math.max(0, WALL_COLLIDER.topY + 0.06 - wallBaseY)
+                : Math.max(0, WALL_COLLIDER.topY - 0.16 - wallBaseY)
+              const gain = isCritical ? 0.038 : 0.014
+              backfillHeight[bin] = Math.min(maxTalus, backfillHeight[bin] + gain)
+              if (bin > 0) backfillHeight[bin - 1] = Math.min(maxTalus, backfillHeight[bin - 1] + gain * 0.55)
+              if (bin < BACKFILL_BINS - 1) {
+                backfillHeight[bin + 1] = Math.min(maxTalus, backfillHeight[bin + 1] + gain * 0.55)
+              }
             } else {
-              d.x = Math.min(d.x, maxX)
+              // Downhill front-face bounce back
+              d.pos.x = WALL_COLLIDER.maxX + d.radius
+              d.vel.x = Math.abs(d.vel.x) * RESTITUTION_WALL
+            }
+          }
+
+          // Explicit Highway Outer Guardrail Collider (catches boulders unless they hop over railTopY)
+          if (
+            d.pos.x + d.radius >= GUARDRAIL_COLLIDER.minX &&
+            prevX < GUARDRAIL_COLLIDER.maxX &&
+            d.pos.z >= GUARDRAIL_COLLIDER.minZ &&
+            d.pos.z <= GUARDRAIL_COLLIDER.maxZ &&
+            d.pos.y - d.radius < GUARDRAIL_COLLIDER.topY
+          ) {
+            d.pos.x = GUARDRAIL_COLLIDER.minX - d.radius
+            const impactSpd = Math.abs(d.vel.x)
+            if (impactSpd > IMPACT_PLUME_THRESHOLD) {
+              spawnImpactPlume(GUARDRAIL_COLLIDER.minX, d.pos.y, d.pos.z, -1, 0.35, 0, impactSpd, isWetDebris)
+            }
+            d.vel.x = -impactSpd * RESTITUTION_RAIL
+            d.vel.z *= 0.5
+          }
+
+          // Integrate quaternion via axis-angle rotation from angVel
+          const angSpd = d.angVel.length()
+          if (angSpd > 0.001) {
+            tmpAxis.copy(d.angVel).divideScalar(angSpd)
+            tmpDeltaQ.setFromAxisAngle(tmpAxis, angSpd * dt)
+            d.quat.premultiply(tmpDeltaQ).normalize()
+          }
+
+          // Check settling or out-of-bounds
+          if (d.pos.x > widthX / 2 - 0.1 || d.pos.x < -widthX / 2 + 0.1) {
+            d.settled = true
+          } else if (onGround && d.vel.lengthSq() < 0.007) {
+            d.vel.set(0, 0, 0)
+            d.angVel.set(0, 0, 0)
+            d.settled = true
+          }
+        } else if (d.settled) {
+          // Gradual natural erosion over ~3.5s (never blinks out in 1 frame)
+          d.settleAge += dt
+          if (d.settleAge > holdDuration) {
+            d.fadeScale = Math.max(0, d.fadeScale - dt / 3.2)
+            if (d.fadeScale <= 0.01) {
+              d.active = false
+              dummy.position.set(0, -30, 0)
+              dummy.scale.setScalar(0.001)
+              dummy.updateMatrix()
+              debrisMesh.setMatrixAt(i, dummy.matrix)
+              continue
             }
           }
         }
 
-        const surfY = getDebrisSurfaceHeight(d.x, d.z, state.tilt, allowSpill)
-        // Slight bounce while actively tumbling, resting flush when settled at road/wall
-        const isMoving = d.x < maxX - 0.03
-        const bounce = reducedMotion || !isMoving ? 0.02 : Math.abs(Math.sin(d.x * 6.5 + d.phase * 12)) * 0.11
-        dummy.position.set(d.x, surfY + 0.045 * d.scale + bounce, d.z)
-        dummy.rotation.set(d.rot, d.rot * 0.7, d.rot * 0.45)
-        dummy.scale.setScalar(d.scale * (isCritical ? 1.15 : isHigh ? 0.9 : 0.6))
+        const sc = d.radius * d.fadeScale
+        dummy.position.copy(d.pos)
+        dummy.quaternion.copy(d.quat)
+        dummy.scale.set(sc * d.shapeScale.x, sc * d.shapeScale.y, sc * d.shapeScale.z)
         dummy.updateMatrix()
         debrisMesh.setMatrixAt(i, dummy.matrix)
       }
       debrisMesh.instanceMatrix.needsUpdate = true
 
-      // 5. Impact Dust / Mud-Spray Plume (Critical)
-      plumeMat.opacity = isCritical ? 0.22 : 0.0
+      // 7. UPDATE IMPACT-DRIVEN DUST & MUD SPRAY PLUMES
+      const airDrag = Math.exp(-3.5 * dt)
       for (let i = 0; i < plumeCount; i++) {
-        if (!isCritical) {
-          dummy.position.set(0, -30, 0)
-          dummy.scale.setScalar(0.001)
-          dummy.updateMatrix()
-          plumeMesh.setMatrixAt(i, dummy.matrix)
+        const pm = plumePool[i]
+        const i3 = i * 3
+        if (!pm.active) {
+          plumePositions[i3 + 1] = -30
+          plumeAlphas[i] = 0
+          plumeSizes[i] = 0
           continue
         }
-        const pm = plumeMeta[i]
         if (!reducedMotion) {
-          pm.age += dt * pm.speed
-          if (pm.age > 1.0) {
-            pm.age = 0
-            pm.x = 1.05 + Math.random() * 0.8
-            pm.z = -0.4 + Math.random() * 2.0
+          pm.age += dt
+          if (pm.age >= pm.life) {
+            pm.active = false
+            plumePositions[i3 + 1] = -30
+            plumeAlphas[i] = 0
+            plumeSizes[i] = 0
+            continue
           }
+          pm.vel.multiplyScalar(airDrag)
+          pm.pos.x += (pm.vel.x + windX * 0.14) * dt
+          pm.pos.y += (pm.vel.y + 0.14) * dt
+          pm.pos.z += (pm.vel.z + windZ * 0.14) * dt
         }
-        const sc = pm.baseScale * (0.4 + pm.age * 1.35) * (1 - pm.age * 0.45)
-        dummy.position.set(pm.x + pm.age * 0.22, 0.85 + pm.age * 0.65, pm.z)
-        dummy.rotation.set(0, 0, 0)
-        dummy.scale.setScalar(Math.max(0.01, sc))
-        dummy.updateMatrix()
-        plumeMesh.setMatrixAt(i, dummy.matrix)
+        const p = pm.age / pm.life
+        plumePositions[i3] = pm.pos.x
+        plumePositions[i3 + 1] = pm.pos.y
+        plumePositions[i3 + 2] = pm.pos.z
+        plumeSizes[i] = pm.baseSize * (0.65 + p * 1.95)
+        plumeAlphas[i] = Math.sin(Math.min(1, p * 4.0) * Math.PI * 0.5) * (1 - p) * 0.34
+        plumeColors[i3] = pm.r
+        plumeColors[i3 + 1] = pm.g
+        plumeColors[i3 + 2] = pm.b
       }
-      plumeMesh.instanceMatrix.needsUpdate = true
+      plumeGeo.attributes.position.needsUpdate = true
+      plumeGeo.attributes.aSize.needsUpdate = true
+      plumeGeo.attributes.aAlpha.needsUpdate = true
+      plumeGeo.attributes.aColor.needsUpdate = true
 
       controls.update()
       renderer.render(scene, camera)
