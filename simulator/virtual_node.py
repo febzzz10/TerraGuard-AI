@@ -27,7 +27,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any
 
-DEFAULT_NODES = ["NER-MZ-01", "NER-ML-02", "NER-SK-03"]
+DEFAULT_NODES = ["NER-MZ-01", "NER-ML-02", "NER-SK-03", "NER-ML-04"]
 
 
 class VirtualSensorNode:
@@ -114,6 +114,7 @@ class VirtualSensorNode:
             "node_id": self.node_id,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "rainfall_mm_hr": rain,
+            "rainfall_24h_mm": round(rain * 2.4 + (35.0 if scenario in ("monsoon_ramp", "offline_recovery") else 8.0), 1),
             "soil_moisture_pct": self.soil_moisture,
             "tilt_deg": self.tilt_deg,
             "vibration_g": vib,
@@ -175,11 +176,18 @@ class VirtualSensorNode:
             risk = res["telemetry"]["risk"]
             health = res["telemetry"]["health"]
             alert = res.get("alert")
-            alert_tag = f" | ALERT: {alert['severity']} ({alert['alert_type']})" if alert else ""
+            alert_tag = (
+                f" | ALERT: {alert['severity']} ({alert.get('ndma_advisory', alert['alert_type'])})"
+                if alert
+                else ""
+            )
+            lt_susc = risk.get("long_term_susceptibility", {}).get("score", 0.0)
+            st_prob = risk.get("short_term_probability", {}).get("probability_pct", 0.0)
             print(
                 f"  [TX OK] {self.node_id} | Rain={packet['rainfall_mm_hr']:5.1f} mm/hr "
                 f"| Moist={packet['soil_moisture_pct']:5.1f}% | Tilt={packet['tilt_deg']:4.2f} deg "
-                f"| Health={health['status']:8s} | Risk={risk['risk_level']:8s} ({risk['risk_score']:5.1f}){alert_tag}"
+                f"| Health={health['status']:8s} | Risk={risk['risk_level']:8s} ({risk['risk_score']:5.1f}) "
+                f"| Susc={lt_susc:4.1f} Prob={st_prob:4.1f}%{alert_tag}"
             )
         except (urllib.error.URLError, TimeoutError) as exc:
             packet["buffered_offline"] = True
@@ -197,7 +205,7 @@ def main() -> None:
     parser.add_argument(
         "--node",
         default="NER-MZ-01",
-        help="Target node ID (NER-MZ-01, NER-ML-02, NER-SK-03)",
+        help="Target node ID (NER-MZ-01, NER-ML-02, NER-SK-03, NER-ML-04)",
     )
     parser.add_argument(
         "--scenario",
@@ -216,7 +224,7 @@ def main() -> None:
 
     if args.scenario == "multi_node":
         nodes = [VirtualSensorNode(nid, args.api) for nid in DEFAULT_NODES]
-        scenarios = ["normal", "monsoon_ramp", "critical_tilt"]
+        scenarios = ["normal", "monsoon_ramp", "critical_tilt", "offline_recovery"]
         for step in range(args.steps):
             print(f"\n--- Tick {step + 1}/{args.steps} ---")
             for node, sc in zip(nodes, scenarios):

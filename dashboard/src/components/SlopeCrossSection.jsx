@@ -477,7 +477,14 @@ function createNerDwelling(wallMat, roofMat, timberMat, stoneMat, winMat, scale 
   return g
 }
 
-export default function SlopeCrossSection({ node, telemetry, risk, health }) {
+export default function SlopeCrossSection({
+  node,
+  telemetry,
+  risk,
+  health,
+  windSpeed = null,
+  windDirection = null,
+}) {
   const mountRef = useRef(null)
   const [webglError, setWebglError] = useState(false)
   const [activePreset, setActivePreset] = useState('isometric')
@@ -493,6 +500,8 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
     riskScore: 10,
     isFault: false,
     elevation: 1132,
+    windSpeed: null,
+    windDirection: null,
   })
 
   useEffect(() => {
@@ -510,8 +519,10 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
       riskScore: Number(risk?.risk_score ?? 0),
       isFault: health?.status === 'FAULT' || Boolean(risk?.suppressed_due_to_fault),
       elevation: node?.elevation_m || 1132,
+      windSpeed: windSpeed !== null && windSpeed !== undefined && Number.isFinite(Number(windSpeed)) ? Number(windSpeed) : null,
+      windDirection: windDirection !== null && windDirection !== undefined && Number.isFinite(Number(windDirection)) ? Number(windDirection) : null,
     }
-  }, [node, telemetry, risk, health])
+  }, [node, telemetry, risk, health, windSpeed, windDirection])
 
   const handleSelectPreset = (key) => {
     setActivePreset(key)
@@ -1942,12 +1953,22 @@ export default function SlopeCrossSection({ node, telemetry, risk, health }) {
       mastGroup.rotation.z = -state.mastTiltRad
 
       if (!reducedMotion) {
-        anemometerGroup.rotation.y += dt * (2.2 + state.rain * 0.16)
+        const liveWindSpin =
+          target.windSpeed !== null
+            ? 1.1 + Math.min(target.windSpeed, 75) * 0.24
+            : 2.2 + state.rain * 0.16
+        anemometerGroup.rotation.y += dt * liveWindSpin
       }
 
       // Smoothly gusting wind vector (used by rain streaks and impact dust plumes)
-      const windX = -(0.95 + rainNorm * 1.45) + Math.sin(state.t * 0.65) * 0.35
-      const windZ = Math.cos(state.t * 0.48) * 0.22
+      let windX = -(0.95 + rainNorm * 1.45) + Math.sin(state.t * 0.65) * 0.35
+      let windZ = Math.cos(state.t * 0.48) * 0.22
+      if (target.windSpeed !== null) {
+        const windMag = Math.min(3.4, 0.35 + (target.windSpeed / 35) * 2.2)
+        const flowRad = (((target.windDirection ?? 210) + 180) * Math.PI) / 180
+        windX = Math.sin(flowRad) * windMag + Math.sin(state.t * 0.65) * 0.22
+        windZ = Math.cos(flowRad) * windMag * 0.65 + Math.cos(state.t * 0.48) * 0.16
+      }
 
       // 3. PHYSICALLY ACCURATE MONSOON RAIN & STRICT SURFACE TERMINATION
       const activeDrops =

@@ -98,6 +98,91 @@
   color: #a1a1a6 !important;
 }
 
+.terraguard-popup .leaflet-popup-content-wrapper,
+.terraguard-popup .leaflet-popup-tip {
+  background: #19191b !important;
+  color: #ededed !important;
+  border: 1px solid rgba(237, 237, 237, 0.12);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55) !important;
+}
+
+.terraguard-popup .leaflet-popup-content {
+  margin: 12px 14px !important;
+}
+
+.terraguard-popup .leaflet-popup-close-button {
+  color: #85858b !important;
+}
+
+@keyframes zone-pulse {
+  0%, 100% {
+    fill-opacity: 0.48;
+    stroke-opacity: 0.95;
+  }
+  50% {
+    fill-opacity: 0.24;
+    stroke-opacity: 0.55;
+  }
+}
+
+.zone-escalated-pulse {
+  animation: zone-pulse 1.8s ease-in-out infinite;
+}
+
+/* Operational Pipeline Bar: strict equal-track grid & zero mid-word clipping */
+.pipeline-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+@media (min-width: 640px) {
+  .pipeline-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1100px) {
+  .pipeline-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+}
+
+.pipeline-stage-cell {
+  position: relative;
+  min-width: 0;
+  padding: 8px 12px;
+}
+
+.pipeline-sublabel {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pipeline-connector {
+  display: none;
+}
+
+@media (min-width: 1100px) {
+  .pipeline-connector {
+    position: absolute;
+    right: -12px;
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    pointer-events: none;
+  }
+}
+
 .active-row-highlight {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
